@@ -42,7 +42,8 @@ jobs:
       - name: Create portable zip
         shell: pwsh
         run: |
-          Compress-Archive -Path src-tauri/target/release/price-db.exe -DestinationPath PriceDB.zip
+          $exeName = node -p "require('./src-tauri/tauri.conf.json').productName"
+          Compress-Archive -Path "src-tauri/target/release/${exeName}.exe" -DestinationPath PriceDB.zip
 
       - name: Upload portable zip and remove installer
         env:
