@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { ref, watch, computed, h } from "vue";
-import { NButton, NSpace, NPagination, NSelect, NIcon, useMessage, useDialog } from "naive-ui";
+import { NButton, NSpace, NPagination, NSelect, NIcon, NInputGroup, NSlider, NTooltip, useMessage, useDialog } from "naive-ui";
 import type { DataTableColumns } from "naive-ui";
 import type Database from "@tauri-apps/plugin-sql";
 import { Pencil, Trash, Refresh } from "@vicons/ionicons5";
-import { fetchPrices, deletePrices, type PriceRecord } from "../api/db";
+import { fetchPrices, smartSearch, deletePrices, type PriceRecord, type ScoredRecord, type SearchMode } from "../api/db";
 import { parseExcel, importToDatabase, exportExcel } from "../api/excel";
 
 const props = defineProps<{
@@ -26,18 +26,45 @@ const loading = ref(false);
 const hasLoaded = ref(false);
 const importing = ref(false);
 const importProgress = ref("");
-const data = ref<PriceRecord[]>([]);
+const scoredData = ref<ScoredRecord[]>([]);
 const total = ref(0);
 const page = ref(1);
 const pageSize = ref(50);
 const keyword = ref("");
 const checkedRowKeys = ref<number[]>([]);
 
+// 搜索模式
+const searchMode = ref<SearchMode>("smart");
+const fuzzyThreshold = ref(0.7);
+
+const searchModeOptions = [
+  { label: "智能", value: "smart" },
+  { label: "精确", value: "exact" },
+  { label: "通配符", value: "glob" },
+];
+
 const pageSizeOptions = [
   { label: "20 条/页", value: 20 },
   { label: "50 条/页", value: 50 },
   { label: "100 条/页", value: 100 },
 ];
+
+// 从 scoredData 提取 record 用于表格显示
+const data = computed(() => scoredData.value.map(s => s.record));
+
+// 动态 placeholder
+const searchPlaceholder = computed(() => {
+  switch (searchMode.value) {
+    case "smart":
+      return "搜索（支持模糊匹配）";
+    case "exact":
+      return "搜索（精确匹配）";
+    case "glob":
+      return "搜索（支持 * 和 ?）";
+    default:
+      return "搜索型号/备注";
+  }
+});
 
 const columns: DataTableColumns<PriceRecord> = [
   { type: "selection", width: 40 },
@@ -90,9 +117,24 @@ const showSkeleton = computed(() => loading.value && !hasLoaded.value);
 async function loadData() {
   loading.value = true;
   try {
-    const result = await fetchPrices(props.db, props.categoryId, keyword.value, page.value, pageSize.value);
-    data.value = result.data;
-    total.value = result.total;
+    // 如果有关键字且是智能/通配符模式，使用 smartSearch
+    if (keyword.value && searchMode.value !== "exact") {
+      const result = await smartSearch(
+        props.db,
+        props.categoryId,
+        keyword.value,
+        { mode: searchMode.value, fuzzyThreshold: fuzzyThreshold.value },
+        page.value,
+        pageSize.value
+      );
+      scoredData.value = result.data;
+      total.value = result.total;
+    } else {
+      // 确确模式或无关键字，使用普通 fetchPrices
+      const result = await fetchPrices(props.db, props.categoryId, keyword.value, page.value, pageSize.value);
+      scoredData.value = result.data.map(r => ({ record: r, score: 0 }));
+      total.value = result.total;
+    }
     hasLoaded.value = true;
   } catch (e: any) {
     message.error("加载失败: " + e);
@@ -188,6 +230,14 @@ function onSearch() {
   searchTimer = setTimeout(triggerLoad, 300);
 }
 
+function onModeChange() {
+  triggerLoad();
+}
+
+function onThresholdChange() {
+  triggerLoad();
+}
+
 function onPageChange(p: number) {
   page.value = p;
   loadData();
@@ -218,15 +268,37 @@ loadData();
   <div style="display: flex; flex-direction: column; height: 100%; gap: 12px;">
     <!-- Toolbar -->
     <div style="display: flex; justify-content: space-between; flex-shrink: 0;">
-      <n-space>
+      <n-space align="center">
+        <!-- 搜索模式选择器 -->
+        <n-select
+          v-model:value="searchMode"
+          :options="searchModeOptions"
+          size="small"
+          style="width: 90px;"
+          @update:value="onModeChange"
+        />
+        <!-- 搜索输入框 -->
         <n-input
           v-model:value="keyword"
-          placeholder="搜索型号/备注"
+          :placeholder="searchPlaceholder"
           clearable
           size="small"
-          style="width: 240px;"
+          style="width: 200px;"
           @update:value="onSearch"
         />
+        <!-- 模糊强度滑块（仅智能模式） -->
+        <div v-if="searchMode === 'smart'" style="display: flex; align-items: center; gap: 8px;">
+          <n-text depth="3" style="font-size: 12px; white-space: nowrap;">模糊度</n-text>
+          <n-slider
+            v-model:value="fuzzyThreshold"
+            :min="0.5"
+            :max="1"
+            :step="0.1"
+            :format-tooltip="(v: number) => v.toFixed(1)"
+            style="width: 80px;"
+            @update:value="onThresholdChange"
+          />
+        </div>
       </n-space>
       <n-space>
         <n-button size="small" type="primary" :loading="importing" @click="handleImport">

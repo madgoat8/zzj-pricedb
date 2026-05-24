@@ -7,6 +7,7 @@ defineProps<{
 const emit = defineEmits<{
   "update:selectedId": [id: number | null];
   manage: [];
+  about: [];
 }>();
 </script>
 
@@ -47,7 +48,7 @@ const emit = defineEmits<{
       </div>
     </div>
 
-    <div style="padding-top: 12px;">
+    <div style="padding-top: 12px; display: flex; flex-direction: column; gap: 8px;">
       <button
         :style="{
           width: '100%',
@@ -60,6 +61,19 @@ const emit = defineEmits<{
         @click="emit('manage')"
       >
         管理分类
+      </button>
+      <button
+        :style="{
+          width: '100%',
+          padding: '8px',
+          border: '1px solid #ddd',
+          borderRadius: '4px',
+          backgroundColor: '#fff',
+          cursor: 'pointer',
+        }"
+        @click="emit('about')"
+      >
+        关于
       </button>
     </div>
   </div>

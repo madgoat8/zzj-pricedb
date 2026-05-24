@@ -1,4 +1,5 @@
 import type Database from "@tauri-apps/plugin-sql";
+import { invoke } from "@tauri-apps/api/core";
 
 export interface PriceRecord {
   id: number;
@@ -15,6 +16,125 @@ export interface PriceRecord {
 export interface PagedResult<T> {
   data: T[];
   total: number;
+}
+
+export interface ScoredRecord {
+  record: PriceRecord;
+  score: number;
+}
+
+export type SearchMode = "exact" | "smart" | "glob";
+
+export interface SearchOptions {
+  mode: SearchMode;
+  fuzzyThreshold: number;
+}
+
+/// 获取搜索候选集（SQL 初筛）
+/// 用于智能搜索的第一阶段，获取最多 2000 条候选记录
+export async function fetchSearchCandidates(
+  db: Database,
+  categoryId: number | null,
+  keyword: string,
+  limit: number = 2000
+): Promise<PriceRecord[]> {
+  const conditions: string[] = [];
+  const filterParams: any[] = [];
+
+  if (categoryId !== null) {
+    filterParams.push(categoryId);
+    conditions.push(`p.category_id = $${filterParams.length}`);
+  }
+
+  // 多关键字拆分
+  if (keyword) {
+    const tokens = keyword.split(/\s+/).filter(t => t.length > 0);
+    for (const token of tokens) {
+      // 转换通配符为 LIKE 模式（如果包含 * 或 ?）
+      let likePattern = `%${token}%`;
+      if (token.includes("*") || token.includes("?")) {
+        // * → %, ? → _
+        likePattern = token.replace(/\*/g, "%").replace(/\?/g, "_");
+        // 如果没有前导/ trailing %，加上
+        if (!likePattern.startsWith("%")) likePattern = "%" + likePattern;
+        if (!likePattern.endsWith("%")) likePattern = likePattern + "%";
+      }
+      filterParams.push(likePattern);
+      conditions.push(`(p.model LIKE $${filterParams.length} ESCAPE '\\' OR p.remark LIKE $${filterParams.length} ESCAPE '\\')`);
+    }
+  }
+
+  const where = conditions.length > 0 ? ` WHERE ${conditions.join(" AND ")}` : "";
+
+  // 获取候选集（JOIN categories 获取分类名）
+  const dataParams = [...filterParams, limit];
+  const limitIdx = filterParams.length + 1;
+  const dataSql = `SELECT p.*, c.name as category_name FROM prices p LEFT JOIN categories c ON p.category_id = c.id${where} ORDER BY p.id DESC LIMIT $${limitIdx}`;
+  const data: PriceRecord[] = await db.select(dataSql, dataParams);
+
+  return data;
+}
+
+/// 智能搜索
+/// 两阶段：SQL 初筛 + Rust 评分排序
+export async function smartSearch(
+  db: Database,
+  categoryId: number | null,
+  keyword: string,
+  options: SearchOptions,
+  page: number = 1,
+  pageSize: number = 50
+): Promise<PagedResult<ScoredRecord>> {
+  // 如果无关键字，使用普通查询
+  if (!keyword) {
+    const result = await fetchPrices(db, categoryId, "", page, pageSize);
+    return {
+      data: result.data.map(r => ({ record: r, score: 0 })),
+      total: result.total,
+    };
+  }
+
+  // 第一阶段：SQL 初筛获取候选集
+  const candidates = await fetchSearchCandidates(db, categoryId, keyword);
+
+  if (candidates.length === 0) {
+    return { data: [], total: 0 };
+  }
+
+  // 第二阶段：调用 Rust 评分排序
+  try {
+    // 先获取总数
+    const total = await invoke<number>("get_search_total", {
+      candidates,
+      keyword,
+      mode: options.mode,
+      fuzzyThreshold: options.fuzzyThreshold,
+    });
+
+    if (total === 0) {
+      return { data: [], total: 0 };
+    }
+
+    // 获取分页后的评分结果
+    const scored = await invoke<ScoredRecord[]>("score_search_results", {
+      candidates,
+      keyword,
+      mode: options.mode,
+      fuzzyThreshold: options.fuzzyThreshold,
+      page,
+      pageSize,
+    });
+
+    return { data: scored, total };
+  } catch (e: any) {
+    // Rust 命令失败，fallback 到普通搜索
+    console.error("Smart search failed, fallback to basic:", e);
+    const result = await fetchPrices(db, categoryId, keyword, page, pageSize);
+    return {
+      data: result.data.map(r => ({ record: r, score: 0 })),
+      total: result.total,
+    };
+  }
 }
 
 export async function fetchPrices(

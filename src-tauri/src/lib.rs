@@ -62,6 +62,8 @@ pub fn run() {
             commands::import_excel,
             commands::export_excel,
             commands::db_path,
+            commands::score_search_results,
+            commands::get_search_total,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

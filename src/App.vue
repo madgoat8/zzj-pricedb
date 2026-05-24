@@ -6,6 +6,7 @@ import CategorySidebar from "./components/CategorySidebar.vue";
 import PriceTable from "./components/PriceTable.vue";
 import CategoryModal from "./components/CategoryModal.vue";
 import PriceFormModal from "./components/PriceFormModal.vue";
+import AboutModal from "./components/AboutModal.vue";
 import Database from "@tauri-apps/plugin-sql";
 
 const db = ref<Database | null>(null);
@@ -14,10 +15,15 @@ const categories = ref<{ id: number; name: string }[]>([]);
 const selectedCategoryId = ref<number | null>(null);
 const showCategoryModal = ref(false);
 const showPriceFormModal = ref(false);
+const showAboutModal = ref(false);
 const editingPrice = ref<any>(null);
 const refreshKey = ref(0);
 
 const dbPath = ref("");
+const aboutModalRef = ref<InstanceType<typeof AboutModal> | null>(null);
+
+// 启动时显示欢迎界面 3 秒
+const showSplash = ref(true);
 
 async function initDb() {
   dbPath.value = await invoke<string>("db_path");
@@ -62,7 +68,13 @@ function onNewPrice() {
   showPriceFormModal.value = true;
 }
 
-onMounted(initDb);
+onMounted(() => {
+  initDb();
+  // 3 秒后关闭启动界面
+  setTimeout(() => {
+    aboutModalRef.value?.close();
+  }, 3000);
+});
 </script>
 
 <template>
@@ -84,6 +96,7 @@ onMounted(initDb);
             :selected-id="selectedCategoryId"
             @update:selected-id="onCategoryChange"
             @manage="showCategoryModal = true"
+            @about="showAboutModal = true"
           />
           <n-text depth="3" style="font-size: 11px; padding-top: 8px; word-break: break-all; flex-shrink: 0;">
             {{ dbPath }}
@@ -129,6 +142,9 @@ onMounted(initDb);
       :default-category-id="selectedCategoryId"
       @saved="onPriceSaved"
     />
+
+    <AboutModal ref="aboutModalRef" v-model:show="showSplash" />
+    <AboutModal v-model:show="showAboutModal" />
     </n-dialog-provider>
   </n-message-provider>
 </template>
