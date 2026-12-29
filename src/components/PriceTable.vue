@@ -1,11 +1,28 @@
 <script setup lang="ts">
-import { ref, watch, computed, h } from "vue";
-import { NButton, NSpace, NPagination, NSelect, NIcon, NInputGroup, NSlider, NTooltip, useMessage, useDialog } from "naive-ui";
+import { ref, watch, computed, h, onMounted, onUnmounted } from "vue";
+import { NButton, NSpace, NPagination, NSelect, NIcon, NSlider, useMessage, useDialog } from "naive-ui";
 import type { DataTableColumns } from "naive-ui";
 import type Database from "@tauri-apps/plugin-sql";
 import { Pencil, Trash, Refresh } from "@vicons/ionicons5";
-import { fetchPrices, smartSearch, deletePrices, type PriceRecord, type ScoredRecord, type SearchMode } from "../api/db";
-import { parseExcel, importToDatabase, exportExcel } from "../api/excel";
+import {
+  fetchPrices,
+  smartSearch,
+  deletePrices,
+  fetchImportVersions,
+  resolveFilteredRecords,
+  IMPORT_FILTER_NONE,
+  type PriceFilter,
+  type PriceRecord,
+  type ScoredRecord,
+  type SearchMode,
+  type SearchOptions,
+  type ImportVersion,
+} from "../api/db";
+import { listen } from "@tauri-apps/api/event";
+import { pickExcelFile, importExcelFile, exportExcel } from "../api/excel";
+import { formatBeijingTime } from "../utils/time";
+import { buildFileFilterOptions, buildTimeFilterOptions } from "../utils/tableOptions";
+import { buildExportRows } from "../utils/exportRows";
 
 const props = defineProps<{
   db: Database;
@@ -32,6 +49,12 @@ const page = ref(1);
 const pageSize = ref(50);
 const keyword = ref("");
 const checkedRowKeys = ref<number[]>([]);
+const candidateTruncated = ref(false);
+
+// 导入批次筛选
+const importVersions = ref<ImportVersion[]>([]);
+const importFileFilter = ref("");
+const importedAtFilter = ref("");
 
 // 搜索模式
 const searchMode = ref<SearchMode>("smart");
@@ -48,6 +71,14 @@ const pageSizeOptions = [
   { label: "50 条/页", value: 50 },
   { label: "100 条/页", value: 100 },
 ];
+
+// 版本（文件名）下拉选项
+const fileFilterOptions = computed(() => buildFileFilterOptions(importVersions.value));
+
+// 导入时间下拉选项（选中文件名后只列该文件对应的批次时间）
+const timeFilterOptions = computed(() =>
+  buildTimeFilterOptions(importVersions.value, importFileFilter.value)
+);
 
 // 从 scoredData 提取 record 用于表格显示
 const data = computed(() => scoredData.value.map(s => s.record));
@@ -79,6 +110,25 @@ const columns: DataTableColumns<PriceRecord> = [
     render: (row) => (row.price != null ? `¥${row.price}` : "-"),
   },
   { title: "备注", key: "remark", width: 150, ellipsis: { tooltip: true } },
+  {
+    title: "导入文件",
+    key: "import_file",
+    width: 300,
+    ellipsis: { tooltip: true },
+    render: (row) => row.import_file ?? "-",
+  },
+  {
+    title: "导入时间",
+    key: "imported_at",
+    width: 170,
+    render: (row) => formatBeijingTime(row.imported_at),
+  },
+  {
+    title: "修改时间",
+    key: "updated_at",
+    width: 170,
+    render: (row) => formatBeijingTime(row.updated_at),
+  },
   {
     title: "操作",
     key: "actions",
@@ -114,26 +164,65 @@ const showEmpty = computed(() => !loading.value && !hasLoaded.value);
 const showTable = computed(() => hasLoaded.value);
 const showSkeleton = computed(() => loading.value && !hasLoaded.value);
 
+async function loadImportVersions() {
+  try {
+    importVersions.value = await fetchImportVersions(props.db);
+    // 清理已不存在的筛选值
+    if (
+      importFileFilter.value &&
+      importFileFilter.value !== IMPORT_FILTER_NONE &&
+      !importVersions.value.some((v) => v.import_file === importFileFilter.value)
+    ) {
+      importFileFilter.value = "";
+    }
+    if (importFileFilter.value === IMPORT_FILTER_NONE) {
+      importedAtFilter.value = "";
+    } else {
+      // 时间筛选只在当前选中的文件范围内校验
+      const scopedVersions = importFileFilter.value
+        ? importVersions.value.filter((v) => v.import_file === importFileFilter.value)
+        : importVersions.value;
+      if (
+        importedAtFilter.value &&
+        !scopedVersions.some((v) => v.imported_at === importedAtFilter.value)
+      ) {
+        importedAtFilter.value = "";
+      }
+    }
+  } catch (e: any) {
+    console.error("加载导入版本失败:", e);
+  }
+}
+
+function currentFilter(): PriceFilter {
+  return {
+    categoryId: props.categoryId,
+    keyword: keyword.value,
+    importFile: importFileFilter.value || null,
+    importedAt: importedAtFilter.value || null,
+  };
+}
+
+function currentSearchOptions(): SearchOptions {
+  return { mode: searchMode.value, fuzzyThreshold: fuzzyThreshold.value };
+}
+
 async function loadData() {
   loading.value = true;
   try {
-    // 如果有关键字且是智能/通配符模式，使用 smartSearch
-    if (keyword.value && searchMode.value !== "exact") {
-      const result = await smartSearch(
-        props.db,
-        props.categoryId,
-        keyword.value,
-        { mode: searchMode.value, fuzzyThreshold: fuzzyThreshold.value },
-        page.value,
-        pageSize.value
-      );
+    const filter = currentFilter();
+    // 有关键字且是智能/通配符模式，使用 smartSearch
+    if (keyword.value.trim() && searchMode.value !== "exact") {
+      const result = await smartSearch(props.db, filter, currentSearchOptions(), page.value, pageSize.value);
       scoredData.value = result.data;
       total.value = result.total;
+      candidateTruncated.value = result.truncated ?? false;
     } else {
-      // 确确模式或无关键字，使用普通 fetchPrices
-      const result = await fetchPrices(props.db, props.categoryId, keyword.value, page.value, pageSize.value);
+      // 精确模式或无关键字，使用普通 fetchPrices
+      const result = await fetchPrices(props.db, filter, page.value, pageSize.value);
       scoredData.value = result.data.map(r => ({ record: r, score: 0 }));
       total.value = result.total;
+      candidateTruncated.value = false;
     }
     hasLoaded.value = true;
   } catch (e: any) {
@@ -164,6 +253,7 @@ async function doDelete(ids: number[]) {
     await deletePrices(props.db, ids);
     message.success(`已删除 ${ids.length} 条`);
     checkedRowKeys.value = checkedRowKeys.value.filter((k) => !ids.includes(k));
+    await loadImportVersions();
     loadData();
   } catch (e: any) {
     message.error("删除失败: " + e);
@@ -182,20 +272,83 @@ function confirmBatchDelete() {
   });
 }
 
+async function handleDeleteFiltered() {
+  try {
+    // 解析当前筛选实际命中的记录，与列表/导出同源
+    const { records, truncated } = await resolveFilteredRecords(
+      props.db,
+      currentFilter(),
+      currentSearchOptions()
+    );
+    if (records.length === 0) {
+      message.warning("当前筛选条件下没有可删除的数据");
+      return;
+    }
+    const ids = records.map((r) => r.id);
+    const count = ids.length;
+    const hasFilter =
+      props.categoryId !== null ||
+      !!keyword.value.trim() ||
+      !!importFileFilter.value ||
+      !!importedAtFilter.value;
+    const baseContent = hasFilter
+      ? `将删除当前筛选条件下的全部 ${count} 条记录，且不可恢复。`
+      : `当前未设置任何筛选条件，将删除全部 ${count} 条记录，且不可恢复！`;
+    const truncatedNote = truncated
+      ? "\n注意：命中结果超过 2000 条候选上限，仅基于最新 2000 条候选处理。"
+      : "";
+    const content = baseContent + truncatedNote;
+    dialog.warning({
+      title: "删除筛选结果",
+      content,
+      positiveText: "继续",
+      negativeText: "取消",
+      onPositiveClick: () => confirmDeleteFiltered(ids),
+    });
+  } catch (e: any) {
+    message.error("获取筛选结果失败: " + e);
+  }
+}
+
+function confirmDeleteFiltered(ids: number[]) {
+  dialog.error({
+    title: "再次确认删除",
+    content: `请再次确认：将永久删除 ${ids.length} 条记录，删除后无法恢复。`,
+    positiveText: "确认删除",
+    negativeText: "取消",
+    onPositiveClick: () => doDeleteFiltered(ids),
+  });
+}
+
+async function doDeleteFiltered(ids: number[]) {
+  try {
+    await deletePrices(props.db, ids);
+    message.success(`已删除 ${ids.length} 条`);
+    checkedRowKeys.value = [];
+    await loadImportVersions();
+    triggerLoad();
+  } catch (e: any) {
+    message.error("删除失败: " + e);
+  }
+}
+
 async function handleImport() {
   if (importing.value) return;
   try {
-    const rows = await parseExcel();
-    if (!rows || rows.length === 0) {
-      message.warning("未读取到数据");
-      return;
-    }
+    const path = await pickExcelFile();
+    if (!path) return;
     importing.value = true;
-    importProgress.value = `正在导入 0/${rows.length}...`;
-    const result = await importToDatabase(props.db, rows, (current: number, total: number) => {
-      importProgress.value = `正在导入 ${current}/${total}...`;
-    });
-    message.success(`导入完成: ${result.success}/${result.total} 条`);
+    importProgress.value = "正在导入...";
+    const summary = await importExcelFile(path);
+    if (summary.total === 0) {
+      message.warning("未读取到数据");
+    } else {
+      message.success(`导入完成: ${summary.success}/${summary.total} 条`);
+      if (summary.invalid_price_count > 0) {
+        message.warning(`${summary.invalid_price_count} 行价格无法解析，已按空价格导入`);
+      }
+    }
+    await loadImportVersions();
     emit("importDone");
   } catch (e: any) {
     message.error("导入失败: " + e);
@@ -206,19 +359,19 @@ async function handleImport() {
 }
 
 async function handleExport() {
-  const rows = [["分类", "规格型号", "参考价格(元)", "版本", "备注"]];
-  for (const r of data.value) {
-    rows.push([
-      r.category_name ?? "",
-      r.model,
-      r.price?.toString() ?? "",
-      r.version ?? "",
-      r.remark ?? "",
-    ]);
-  }
   try {
-    const ok = await exportExcel(rows);
-    if (ok) message.success("导出成功");
+    const { records: all, truncated } = await resolveFilteredRecords(
+      props.db,
+      currentFilter(),
+      currentSearchOptions()
+    );
+    const ok = await exportExcel(buildExportRows(all));
+    if (ok) {
+      message.success(`导出成功，共 ${all.length} 条`);
+      if (truncated) {
+        message.warning("结果超过 2000 条候选上限，仅导出最新 2000 条候选");
+      }
+    }
   } catch (e: any) {
     message.error("导出失败: " + e);
   }
@@ -235,6 +388,15 @@ function onModeChange() {
 }
 
 function onThresholdChange() {
+  triggerLoad();
+}
+
+function onImportFileChange() {
+  importedAtFilter.value = "";
+  triggerLoad();
+}
+
+function onImportedAtChange() {
   triggerLoad();
 }
 
@@ -255,12 +417,30 @@ watch(() => props.categoryId, () => {
 
 // Watch refreshKey for import/save/delete
 watch(() => props.refreshKey, () => {
+  loadImportVersions();
   if (hasLoaded.value) {
     loadData();
   }
 });
 
 // Auto-load on mount
+let unlistenImportProgress: (() => void) | null = null;
+onMounted(async () => {
+  loadImportVersions();
+  try {
+    unlistenImportProgress = await listen<{ current: number; total: number }>(
+      "import-progress",
+      (event) => {
+        importProgress.value = `正在导入 ${event.payload.current}/${event.payload.total}...`;
+      }
+    );
+  } catch (e) {
+    console.error("监听导入进度失败:", e);
+  }
+});
+onUnmounted(() => {
+  unlistenImportProgress?.();
+});
 loadData();
 </script>
 
@@ -311,6 +491,29 @@ loadData();
       </n-space>
     </div>
 
+    <!-- 版本筛选 -->
+    <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+      <n-text depth="3" style="font-size: 12px; white-space: nowrap;">版本筛选</n-text>
+      <n-select
+        v-model:value="importFileFilter"
+        :options="fileFilterOptions"
+        size="small"
+        style="width: 420px;"
+        @update:value="onImportFileChange"
+      />
+      <n-select
+        v-model:value="importedAtFilter"
+        :options="timeFilterOptions"
+        :disabled="importFileFilter === IMPORT_FILTER_NONE"
+        size="small"
+        style="width: 320px;"
+        @update:value="onImportedAtChange"
+      />
+      <n-text v-if="candidateTruncated" type="warning" style="font-size: 12px;">
+        结果超过 2000 条候选上限，列表/导出/删除仅基于最新 2000 条候选
+      </n-text>
+    </div>
+
     <!-- Content area -->
     <div style="flex: 1; overflow: hidden; display: flex; flex-direction: column;">
 
@@ -338,7 +541,7 @@ loadData();
           :loading="loading"
           :row-key="(row: any) => row.id"
           v-model:checked-row-keys="checkedRowKeys"
-          :scroll-x="700"
+          :scroll-x="1460"
           :row-props="() => ({ style: { fontSize: '13px' } })"
           size="small"
           flex-height
@@ -351,6 +554,9 @@ loadData();
             <n-button size="small" type="primary" @click="emit('new')">新增</n-button>
             <n-button size="small" type="error" :disabled="checkedRowKeys.length === 0" @click="confirmBatchDelete">
               批量删除 ({{ checkedRowKeys.length }})
+            </n-button>
+            <n-button size="small" type="error" ghost :disabled="total === 0" @click="handleDeleteFiltered">
+              删除筛选结果
             </n-button>
           </n-space>
           <n-space size="small" align="center">

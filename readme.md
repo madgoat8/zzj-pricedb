@@ -45,6 +45,8 @@
 | created_at | DATETIME | 创建时间 |
 | updated_at | DATETIME | 修改时间 |
 | remark | TEXT | 备注 |
+| import_file | TEXT | 导入原始文件名（手工录入为 NULL） |
+| imported_at | DATETIME | 导入时间戳，UTC ISO 格式（手工录入为 NULL） |
 
 ## Excel 数据映射
 
@@ -53,6 +55,8 @@
 | 名称 | categories.name | 低压闸阀 |
 | 规格型号 | prices.model | Z15T-10 DN15 |
 | 参考价格（元） | prices.price | 21 |
+
+导入时还会把原始文件名写入 `import_file`、导入时间戳写入 `imported_at`，界面可按导入批次（文件名 + 时间）筛选。
 
 ## 项目结构
 

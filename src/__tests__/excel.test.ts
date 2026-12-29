@@ -1,107 +1,68 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { importToDatabase, type ImportedRow } from "../api/excel";
 
-function createMockDb(existingCategories: { id: number; name: string }[] = []) {
-  let selectCallCount = 0;
-  return {
-    select: vi.fn().mockImplementation(() => {
-      selectCallCount++;
-      // First call is for categories after INSERT OR IGNORE
-      if (selectCallCount === 1) {
-        return Promise.resolve(existingCategories);
-      }
-      return Promise.resolve([]);
-    }),
-    execute: vi.fn().mockResolvedValue({ rowsAffected: 1 }),
-  } as any;
-}
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
 
-describe("importToDatabase", () => {
-  it("creates categories from sheet names", async () => {
-    const db = createMockDb([
-      { id: 1, name: "低压闸阀" },
-      { id: 2, name: "中压闸阀" },
-    ]);
-    const rows: ImportedRow[] = [
-      { sheet_name: "低压闸阀", model: "Z15T-10 DN15", price: 21 },
-      { sheet_name: "中压闸阀", model: "CL150 DN15", price: 198 },
-    ];
+import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { pickExcelFile, importExcelFile, exportExcel } from "../api/excel";
 
-    await importToDatabase(db, rows);
+const mockInvoke = invoke as any;
+const mockOpen = open as any;
+const mockSave = save as any;
 
-    // Should call INSERT OR IGNORE for each unique category
-    const categoryInserts = db.execute.mock.calls.filter((c: any[]) =>
-      String(c[0]).includes("INSERT OR IGNORE INTO categories")
+describe("pickExcelFile", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("returns selected path", async () => {
+    mockOpen.mockResolvedValueOnce("/tmp/附件1.xlsx");
+    await expect(pickExcelFile()).resolves.toBe("/tmp/附件1.xlsx");
+    expect(mockOpen).toHaveBeenCalledWith(
+      expect.objectContaining({
+        multiple: false,
+        filters: [{ name: "Excel", extensions: ["xlsx", "xls"] }],
+      })
     );
-    expect(categoryInserts).toHaveLength(2);
   });
 
-  it("batch inserts prices in chunks", async () => {
-    const db = createMockDb([{ id: 1, name: "低压闸阀" }]);
-    const rows: ImportedRow[] = Array.from({ length: 1200 }, (_, i) => ({
-      sheet_name: "低压闸阀",
-      model: `DN${i}`,
-      price: i * 10,
-    }));
+  it("returns null when dialog is cancelled", async () => {
+    mockOpen.mockResolvedValueOnce(null);
+    await expect(pickExcelFile()).resolves.toBeNull();
+  });
+});
 
-    await importToDatabase(db, rows);
+describe("importExcelFile", () => {
+  beforeEach(() => vi.clearAllMocks());
 
-    // Should batch insert: 500 + 500 + 200 = 3 price inserts
-    const priceInserts = db.execute.mock.calls.filter((c: any[]) =>
-      String(c[0]).includes("INSERT INTO prices")
-    );
-    expect(priceInserts).toHaveLength(3);
+  it("invokes import_excel_to_db and returns summary", async () => {
+    const summary = { total: 3, success: 2, invalid_price_count: 1 };
+    mockInvoke.mockResolvedValueOnce(summary);
+    await expect(importExcelFile("/tmp/a.xlsx")).resolves.toEqual(summary);
+    expect(mockInvoke).toHaveBeenCalledWith("import_excel_to_db", { path: "/tmp/a.xlsx" });
   });
 
-  it("calls onProgress callback", async () => {
-    const db = createMockDb([{ id: 1, name: "test" }]);
-    const rows: ImportedRow[] = Array.from({ length: 600 }, (_, i) => ({
-      sheet_name: "test",
-      model: `M${i}`,
-      price: i,
-    }));
-    const onProgress = vi.fn();
+  it("propagates invocation errors", async () => {
+    mockInvoke.mockRejectedValueOnce(new Error("解析失败"));
+    await expect(importExcelFile("/tmp/bad.xls")).rejects.toThrow("解析失败");
+  });
+});
 
-    await importToDatabase(db, rows, onProgress);
+describe("exportExcel", () => {
+  beforeEach(() => vi.clearAllMocks());
 
-    expect(onProgress).toHaveBeenCalled();
-    // Should report progress at least twice (batch of 500 + batch of 100)
-    expect(onProgress.mock.calls.length).toBeGreaterThanOrEqual(2);
-    // Last call should report full total
-    const lastCall = onProgress.mock.calls[onProgress.mock.calls.length - 1];
-    expect(lastCall[1]).toBe(600);
+  it("returns false when save dialog is cancelled", async () => {
+    mockSave.mockResolvedValueOnce(null);
+    await expect(exportExcel([["a"]])).resolves.toBe(false);
+    expect(mockInvoke).not.toHaveBeenCalled();
   });
 
-  it("skips rows with unknown category", async () => {
-    // Mock db returns empty categories (no match)
-    const db = {
-      select: vi.fn().mockResolvedValue([]),
-      execute: vi.fn().mockResolvedValue({ rowsAffected: 1 }),
-    } as any;
-    const rows: ImportedRow[] = [
-      { sheet_name: "不存在的分类", model: "X", price: 1 },
-    ];
-
-    const result = await importToDatabase(db, rows);
-
-    expect(result.success).toBe(0);
-    // Should not attempt price insert
-    const priceInserts = db.execute.mock.calls.filter((c: any[]) =>
-      String(c[0]).includes("INSERT INTO prices")
-    );
-    expect(priceInserts).toHaveLength(0);
-  });
-
-  it("returns correct total and success count", async () => {
-    const db = createMockDb([{ id: 1, name: "cat" }]);
-    const rows: ImportedRow[] = [
-      { sheet_name: "cat", model: "A", price: 1 },
-      { sheet_name: "cat", model: "B", price: 2 },
-    ];
-
-    const result = await importToDatabase(db, rows);
-
-    expect(result.total).toBe(2);
-    expect(result.success).toBe(2);
+  it("invokes export_excel and returns true", async () => {
+    mockSave.mockResolvedValueOnce("/tmp/out.xlsx");
+    mockInvoke.mockResolvedValueOnce(undefined);
+    await expect(exportExcel([["a"]])).resolves.toBe(true);
+    expect(mockInvoke).toHaveBeenCalledWith("export_excel", {
+      path: "/tmp/out.xlsx",
+      data: [["a"]],
+    });
   });
 });

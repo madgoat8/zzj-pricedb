@@ -1,21 +1,35 @@
-use calamine::{open_workbook, Reader, Xlsx};
+use calamine::{open_workbook_auto, Reader};
 use rust_xlsxwriter::Workbook;
+use sqlx::{SqliteConnection, SqlitePool};
 use std::env;
-use std::fs::File;
-use std::io::BufReader;
+use std::path::Path;
+use tauri::Emitter;
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, PartialEq)]
 pub struct ImportedRow {
     pub sheet_name: String,
     pub model: String,
     pub price: Option<f64>,
 }
 
-#[tauri::command]
-pub fn import_excel(path: String) -> Result<Vec<ImportedRow>, String> {
-    let mut workbook: Xlsx<BufReader<File>> =
-        open_workbook(&path).map_err(|e: calamine::XlsxError| e.to_string())?;
+#[derive(Debug, serde::Serialize)]
+pub struct ImportParseResult {
+    pub rows: Vec<ImportedRow>,
+    pub invalid_price_count: usize,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ImportSummary {
+    pub total: usize,
+    pub success: usize,
+    pub invalid_price_count: usize,
+}
+
+/// 解析 Excel（xlsx / xls 等，按内容自动识别格式）
+fn parse_excel_file(path: &str) -> Result<ImportParseResult, String> {
+    let mut workbook = open_workbook_auto(path).map_err(|e| e.to_string())?;
     let mut rows: Vec<ImportedRow> = Vec::new();
+    let mut invalid_price_count = 0usize;
 
     for sheet_name in workbook.sheet_names().to_owned() {
         let range = match workbook.worksheet_range(&sheet_name) {
@@ -35,7 +49,18 @@ pub fn import_excel(path: String) -> Result<Vec<ImportedRow>, String> {
             if model.is_empty() {
                 continue;
             }
-            let price = cells[3].trim().parse::<f64>().ok();
+            let price_text = cells[3].trim();
+            let price = if price_text.is_empty() {
+                None
+            } else {
+                match price_text.parse::<f64>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        invalid_price_count += 1;
+                        None
+                    }
+                }
+            };
             rows.push(ImportedRow {
                 sheet_name: sheet_name.clone(),
                 model,
@@ -44,7 +69,120 @@ pub fn import_excel(path: String) -> Result<Vec<ImportedRow>, String> {
         }
     }
 
-    Ok(rows)
+    Ok(ImportParseResult {
+        rows,
+        invalid_price_count,
+    })
+}
+
+/// 在调用方的事务中写入分类与价格行
+async fn insert_import_rows<F: FnMut(usize, usize)>(
+    conn: &mut SqliteConnection,
+    rows: &[ImportedRow],
+    file_name: &str,
+    imported_at: &str,
+    mut on_progress: F,
+) -> Result<usize, sqlx::Error> {
+    let mut categories: Vec<&str> = rows.iter().map(|r| r.sheet_name.as_str()).collect();
+    categories.sort_unstable();
+    categories.dedup();
+
+    for name in categories {
+        sqlx::query("INSERT OR IGNORE INTO categories (name) VALUES (?)")
+            .bind(name)
+            .execute(&mut *conn)
+            .await?;
+    }
+
+    let existing: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, name FROM categories")
+            .fetch_all(&mut *conn)
+            .await?;
+    let name_to_id: std::collections::HashMap<String, i64> =
+        existing.into_iter().map(|(id, name)| (name, id)).collect();
+
+    let total = rows.len();
+    let mut success = 0usize;
+    for (index, row) in rows.iter().enumerate() {
+        let Some(category_id) = name_to_id.get(&row.sheet_name) else {
+            continue;
+        };
+        sqlx::query(
+            "INSERT INTO prices (category_id, model, price, import_file, imported_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(category_id)
+        .bind(&row.model)
+        .bind(row.price)
+        .bind(file_name)
+        .bind(imported_at)
+        .bind(imported_at)
+        .bind(imported_at)
+        .execute(&mut *conn)
+        .await?;
+        success += 1;
+        if (index + 1) % 500 == 0 || index + 1 == total {
+            on_progress(index + 1, total);
+        }
+    }
+    Ok(success)
+}
+
+/// 导入 Excel 并在单个事务中写入数据库
+#[tauri::command]
+pub async fn import_excel_to_db(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<ImportSummary, String> {
+    let file_name = Path::new(&path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.clone());
+
+    let parse_path = path.clone();
+    let parsed = tauri::async_runtime::spawn_blocking(move || parse_excel_file(&parse_path))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    let total = parsed.rows.len();
+    if total == 0 {
+        return Ok(ImportSummary {
+            total: 0,
+            success: 0,
+            invalid_price_count: parsed.invalid_price_count,
+        });
+    }
+
+    let db_url = crate::get_db_url();
+    let pool = SqlitePool::connect(&db_url)
+        .await
+        .map_err(|e| e.to_string())?;
+    let imported_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let success = insert_import_rows(
+        &mut tx,
+        &parsed.rows,
+        &file_name,
+        &imported_at,
+        |current, total| {
+            let _ = app.emit(
+                "import-progress",
+                serde_json::json!({ "current": current, "total": total }),
+            );
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    pool.close().await;
+
+    Ok(ImportSummary {
+        total,
+        success,
+        invalid_price_count: parsed.invalid_price_count,
+    })
 }
 
 #[tauri::command]
@@ -150,7 +288,6 @@ pub fn score_search_results(
     // 分页
     let start = ((page - 1) * page_size) as usize;
     let page_size_usize = page_size as usize;
-    let total = scored.len();
 
     // 返回分页后的结果
     Ok(scored.into_iter().skip(start).take(page_size_usize).collect())
@@ -380,4 +517,185 @@ fn levenshtein_distance(a: &str, b: &str) -> usize {
     }
 
     dp[a_len][b_len]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn test_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE categories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE prices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category_id INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                price REAL,
+                version TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                remark TEXT,
+                import_file TEXT,
+                imported_at DATETIME
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    #[test]
+    fn parse_excel_file_reads_rows_and_counts_invalid_prices() {
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet();
+        worksheet.set_name("中压闸阀").unwrap();
+        worksheet.write_string(0, 0, "序号").unwrap();
+        worksheet.write_string(0, 1, "名称").unwrap();
+        worksheet.write_string(0, 2, "规格型号").unwrap();
+        worksheet.write_string(0, 3, "参考价格").unwrap();
+        worksheet.write_string(1, 2, "Z541W-64RL DN400").unwrap();
+        worksheet.write_string(1, 3, "76696").unwrap();
+        worksheet.write_string(2, 2, "M2").unwrap();
+        worksheet.write_string(2, 3, "¥1,234").unwrap();
+        worksheet.write_string(3, 2, "M3").unwrap();
+
+        let path = std::env::temp_dir().join(format!(
+            "zzj_price_parse_test_{}.xlsx",
+            std::process::id()
+        ));
+        workbook.save(&path).unwrap();
+
+        let parsed = parse_excel_file(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(parsed.rows.len(), 3);
+        assert_eq!(parsed.rows[0].sheet_name, "中压闸阀");
+        assert_eq!(parsed.rows[0].model, "Z541W-64RL DN400");
+        assert_eq!(parsed.rows[0].price, Some(76696.0));
+        assert_eq!(parsed.rows[1].price, None);
+        assert_eq!(parsed.rows[2].price, None);
+        assert_eq!(parsed.invalid_price_count, 1);
+    }
+
+    #[tokio::test]
+    async fn insert_import_rows_writes_categories_prices_and_progress() {
+        let pool = test_pool().await;
+        let rows = vec![
+            ImportedRow {
+                sheet_name: "中压闸阀".into(),
+                model: "Z541W-64RL DN400".into(),
+                price: Some(76696.0),
+            },
+            ImportedRow {
+                sheet_name: "中压闸阀".into(),
+                model: "M2".into(),
+                price: None,
+            },
+        ];
+        let mut events = Vec::new();
+        let mut tx = pool.begin().await.unwrap();
+        let success = insert_import_rows(
+            &mut tx,
+            &rows,
+            "价格.xlsx",
+            "2026-12-29T02:30:00.000Z",
+            |current, total| events.push((current, total)),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        assert_eq!(success, 2);
+        assert_eq!(events, vec![(2, 2)]);
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM prices")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count.0, 2);
+        let row: (String, Option<f64>, String, String) = sqlx::query_as(
+            "SELECT model, price, import_file, imported_at FROM prices WHERE model = 'Z541W-64RL DN400'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "Z541W-64RL DN400");
+        assert_eq!(row.1, Some(76696.0));
+        assert_eq!(row.2, "价格.xlsx");
+        assert_eq!(row.3, "2026-12-29T02:30:00.000Z");
+    }
+
+    #[tokio::test]
+    async fn import_transaction_rolls_back_on_error() {
+        let pool = test_pool().await;
+        // 用 CHECK 约束让第二条记录失败，验证整个事务回滚
+        sqlx::query("DROP TABLE prices").execute(&pool).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE prices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category_id INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                price REAL CHECK (price IS NULL OR price < 1000),
+                version TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                remark TEXT,
+                import_file TEXT,
+                imported_at DATETIME
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let rows = vec![
+            ImportedRow {
+                sheet_name: "中压闸阀".into(),
+                model: "OK".into(),
+                price: Some(10.0),
+            },
+            ImportedRow {
+                sheet_name: "中压闸阀".into(),
+                model: "BAD".into(),
+                price: Some(2000.0),
+            },
+        ];
+        let mut tx = pool.begin().await.unwrap();
+        let result = insert_import_rows(
+            &mut tx,
+            &rows,
+            "价格.xlsx",
+            "2026-12-29T02:30:00.000Z",
+            |_, _| {},
+        )
+        .await;
+        assert!(result.is_err());
+        drop(tx);
+
+        let price_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM prices")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let category_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM categories")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(price_count.0, 0);
+        assert_eq!(category_count.0, 0);
+    }
 }
