@@ -65,6 +65,12 @@ pub(crate) fn build_migrations() -> Vec<Migration> {
             sql: "CREATE INDEX IF NOT EXISTS idx_prices_import ON prices(import_file, imported_at);",
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 6,
+            description: "add_caliber_to_prices",
+            sql: "ALTER TABLE prices ADD COLUMN caliber TEXT;",
+            kind: MigrationKind::Up,
+        },
     ]
 }
 
@@ -123,8 +129,8 @@ mod tests {
             sqlx::query(migration.sql).execute(&pool).await.unwrap();
         }
 
-        let row: (Option<String>, Option<String>, String) = sqlx::query_as(
-            "SELECT import_file, imported_at, version FROM prices WHERE model = 'M1'",
+        let row: (Option<String>, Option<String>, String, Option<String>) = sqlx::query_as(
+            "SELECT import_file, imported_at, version, caliber FROM prices WHERE model = 'M1'",
         )
         .fetch_one(&pool)
         .await
@@ -132,6 +138,7 @@ mod tests {
         assert_eq!(row.0, None);
         assert_eq!(row.1, None);
         assert_eq!(row.2, "v1");
+        assert_eq!(row.3, None);
 
         let columns: Vec<(String,)> =
             sqlx::query_as("SELECT name FROM pragma_table_info('prices')")
@@ -140,5 +147,6 @@ mod tests {
                 .unwrap();
         assert!(columns.iter().any(|c| c.0 == "import_file"));
         assert!(columns.iter().any(|c| c.0 == "imported_at"));
+        assert!(columns.iter().any(|c| c.0 == "caliber"));
     }
 }

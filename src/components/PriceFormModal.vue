@@ -21,6 +21,7 @@ const message = useMessage();
 const form = ref({
   category_id: null as number | null,
   model: "",
+  caliber: "",
   price: null as number | null,
   version: "",
   remark: "",
@@ -37,6 +38,7 @@ watch(
         form.value = {
           category_id: props.price.category_id,
           model: props.price.model,
+          caliber: props.price.caliber ?? "",
           price: props.price.price,
           version: props.price.version ?? "",
           remark: props.price.remark ?? "",
@@ -46,6 +48,7 @@ watch(
         form.value = {
           category_id: props.defaultCategoryId,
           model: "",
+          caliber: "",
           price: null,
           version: "",
           remark: "",
@@ -64,6 +67,7 @@ async function handleSave() {
     const data = {
       category_id: form.value.category_id,
       model: form.value.model,
+      caliber: form.value.caliber.trim() || null,
       price: form.value.price,
       version: form.value.version || null,
       remark: form.value.remark || null,
@@ -100,6 +104,9 @@ async function handleSave() {
       </n-form-item>
       <n-form-item label="规格型号" required>
         <n-input v-model:value="form.model" placeholder="输入规格型号" />
+      </n-form-item>
+      <n-form-item label="口径">
+        <n-input v-model:value="form.caliber" placeholder="输入口径，如 DN20" />
       </n-form-item>
       <n-form-item label="参考价格">
         <n-input-number v-model:value="form.price" placeholder="输入价格" style="width: 100%;" :show-button="false">

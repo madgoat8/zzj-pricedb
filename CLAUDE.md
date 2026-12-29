@@ -44,7 +44,7 @@ Network proxy if needed: `export https_proxy=http://127.0.0.1:7890`
 
 **Database schema** (migrations in `src-tauri/src/lib.rs`):
 - `categories`: id, name (UNIQUE), created_at
-- `prices`: id, category_id (FK→categories), model, price, version, created_at, updated_at, remark, import_file, imported_at（后两列记录导入批次：原始文件名 + 导入时间，手工录入为 NULL）
+- `prices`: id, category_id (FK→categories), model, caliber（口径）, price, version, created_at, updated_at, remark, import_file, imported_at（后两列记录导入批次：原始文件名 + 导入时间，手工录入为 NULL）
 
 **Excel import mapping:** Sheet name → category, column[2] → model, column[3] → price. Header row (index 0) is skipped.
 

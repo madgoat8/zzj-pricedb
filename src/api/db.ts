@@ -7,6 +7,7 @@ export interface PriceRecord {
   category_id: number;
   category_name?: string;
   model: string;
+  caliber: string | null;
   price: number | null;
   version: string | null;
   created_at: string;
@@ -140,7 +141,7 @@ export function buildPriceWhere(filter: PriceFilter = {}): WhereClause {
   for (const pattern of keywordPatterns(filter.keyword)) {
     params.push(pattern);
     conditions.push(
-      `(p.model LIKE $${params.length} ESCAPE '\\' OR p.remark LIKE $${params.length} ESCAPE '\\')`
+      `(p.model LIKE $${params.length} ESCAPE '\\' OR p.remark LIKE $${params.length} ESCAPE '\\' OR p.caliber LIKE $${params.length} ESCAPE '\\')`
     );
   }
 
@@ -329,23 +330,37 @@ export async function resolveFilteredRecords(
 
 export async function insertPrice(
   db: Database,
-  data: { category_id: number; model: string; price: number | null; version: string | null; remark: string | null }
+  data: {
+    category_id: number;
+    model: string;
+    caliber: string | null;
+    price: number | null;
+    version: string | null;
+    remark: string | null;
+  }
 ) {
   const now = nowIso();
   return db.execute(
-    `INSERT INTO prices (category_id, model, price, version, remark, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-    [data.category_id, data.model, data.price, data.version, data.remark, now, now]
+    `INSERT INTO prices (category_id, model, caliber, price, version, remark, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [data.category_id, data.model, data.caliber, data.price, data.version, data.remark, now, now]
   );
 }
 
 export async function updatePrice(
   db: Database,
   id: number,
-  data: { category_id: number; model: string; price: number | null; version: string | null; remark: string | null }
+  data: {
+    category_id: number;
+    model: string;
+    caliber: string | null;
+    price: number | null;
+    version: string | null;
+    remark: string | null;
+  }
 ) {
   return db.execute(
-    `UPDATE prices SET category_id = $1, model = $2, price = $3, version = $4, remark = $5, updated_at = $6 WHERE id = $7`,
-    [data.category_id, data.model, data.price, data.version, data.remark, nowIso(), id]
+    `UPDATE prices SET category_id = $1, model = $2, caliber = $3, price = $4, version = $5, remark = $6, updated_at = $7 WHERE id = $8`,
+    [data.category_id, data.model, data.caliber, data.price, data.version, data.remark, nowIso(), id]
   );
 }
 

@@ -33,6 +33,8 @@ describe("buildPriceWhere", () => {
     const { where, params } = buildPriceWhere({ keyword: "DN 闸阀" });
     expect(where).toContain("p.model LIKE $1 ESCAPE '\\'");
     expect(where).toContain("p.model LIKE $2 ESCAPE '\\'");
+    expect(where).toContain("p.caliber LIKE $1 ESCAPE '\\'");
+    expect(where).toContain("p.caliber LIKE $2 ESCAPE '\\'");
     expect(params).toEqual(["%DN%", "%闸阀%"]);
   });
 
@@ -198,19 +200,20 @@ describe("fetchAllPrices", () => {
 describe("insertPrice", () => {
   it("executes insert with correct params", async () => {
     const db = createMockDb();
-    await insertPrice(db, { category_id: 1, model: "Z15T-10 DN15", price: 21, version: "v1", remark: "test" });
+    await insertPrice(db, { category_id: 1, model: "Z15T-10", caliber: "DN15", price: 21, version: "v1", remark: "test" });
     const [sql, params] = db.execute.mock.calls[0];
     expect(sql).toContain("INSERT INTO prices");
-    expect(params.slice(0, 5)).toEqual([1, "Z15T-10 DN15", 21, "v1", "test"]);
-    expect(params[5]).toBe(params[6]);
-    expect(params[5]).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(sql).toContain("caliber");
+    expect(params.slice(0, 6)).toEqual([1, "Z15T-10", "DN15", 21, "v1", "test"]);
+    expect(params[6]).toBe(params[7]);
+    expect(params[6]).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
   });
 
   it("handles null values", async () => {
     const db = createMockDb();
-    await insertPrice(db, { category_id: 1, model: "Z15T-10 DN15", price: null, version: null, remark: null });
+    await insertPrice(db, { category_id: 1, model: "Z15T-10 DN15", caliber: null, price: null, version: null, remark: null });
     const [, params] = db.execute.mock.calls[0];
-    expect(params.slice(0, 5)).toEqual([1, "Z15T-10 DN15", null, null, null]);
+    expect(params.slice(0, 6)).toEqual([1, "Z15T-10 DN15", null, null, null, null]);
   });
 });
 

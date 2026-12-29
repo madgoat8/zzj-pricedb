@@ -102,6 +102,13 @@ const columns: DataTableColumns<PriceRecord> = [
   { title: "分类", key: "category_name", width: 110, ellipsis: { tooltip: true } },
   { title: "规格型号", key: "model", ellipsis: { tooltip: true }, sorter: (a, b) => (a.model ?? "").localeCompare(b.model ?? "") },
   {
+    title: "口径",
+    key: "caliber",
+    width: 120,
+    ellipsis: { tooltip: true },
+    render: (row) => row.caliber ?? "-",
+  },
+  {
     title: "参考价格(元)",
     key: "price",
     width: 120,
@@ -541,7 +548,7 @@ loadData();
           :loading="loading"
           :row-key="(row: any) => row.id"
           v-model:checked-row-keys="checkedRowKeys"
-          :scroll-x="1460"
+          :scroll-x="1580"
           :row-props="() => ({ style: { fontSize: '13px' } })"
           size="small"
           flex-height

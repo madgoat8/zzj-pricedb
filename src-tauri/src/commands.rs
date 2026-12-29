@@ -9,6 +9,7 @@ use tauri::Emitter;
 pub struct ImportedRow {
     pub sheet_name: String,
     pub model: String,
+    pub caliber: Option<String>,
     pub price: Option<f64>,
 }
 
@@ -25,6 +26,63 @@ pub struct ImportSummary {
     pub invalid_price_count: usize,
 }
 
+/// 表头归一化：去掉空白字符（含换行、全角空格）
+fn normalize_header(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '\u{3000}')
+        .collect()
+}
+
+/// 数值口径（如 15 / 15.0）统一补 DN 前缀；文本口径原样 trim
+fn normalize_caliber(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(v) = s.parse::<f64>() {
+        if v.fract() == 0.0 {
+            return Some(format!("DN{}", v as i64));
+        }
+    }
+    Some(s.to_string())
+}
+
+struct ColumnMap {
+    model: usize,
+    caliber: Option<usize>,
+    price: usize,
+}
+
+/// 按表头文本定位列，兼容 2019 / 2021 两种模板
+fn find_columns(header: &[String], sheet_name: &str) -> Result<ColumnMap, String> {
+    let mut model = None;
+    let mut caliber = None;
+    let mut price = None;
+    for (idx, raw) in header.iter().enumerate() {
+        let h = normalize_header(raw);
+        if h == "规格型号" || h == "型号" {
+            if model.is_none() {
+                model = Some(idx);
+            }
+        } else if h == "口径" {
+            if caliber.is_none() {
+                caliber = Some(idx);
+            }
+        } else if h.contains("参考价格") {
+            if price.is_none() {
+                price = Some(idx);
+            }
+        }
+    }
+    let model = model.ok_or_else(|| format!("工作表「{sheet_name}」缺少“规格型号/型号”列"))?;
+    let price = price.ok_or_else(|| format!("工作表「{sheet_name}」缺少“参考价格”列"))?;
+    Ok(ColumnMap {
+        model,
+        caliber,
+        price,
+    })
+}
+
 /// 解析 Excel（xlsx / xls 等，按内容自动识别格式）
 fn parse_excel_file(path: &str) -> Result<ImportParseResult, String> {
     let mut workbook = open_workbook_auto(path).map_err(|e| e.to_string())?;
@@ -37,19 +95,25 @@ fn parse_excel_file(path: &str) -> Result<ImportParseResult, String> {
             Err(_) => continue,
         };
 
-        for (i, row) in range.rows().enumerate() {
-            if i == 0 {
-                continue;
-            }
-            let cells: Vec<String> = row.iter().map(|c| c.to_string()).collect();
-            if cells.len() < 4 {
-                continue;
-            }
-            let model = cells[2].trim().to_string();
+        let mut iter = range.rows();
+        let Some(header_row) = iter.next() else {
+            continue;
+        };
+        let header: Vec<String> = header_row.iter().map(|c| c.to_string()).collect();
+        if header.iter().all(|h| normalize_header(h).is_empty()) {
+            continue;
+        }
+        let cols = find_columns(&header, &sheet_name)?;
+
+        for row in iter {
+            let cell = |idx: usize| -> String {
+                row.get(idx).map(|c| c.to_string()).unwrap_or_default()
+            };
+            let model = cell(cols.model).trim().to_string();
             if model.is_empty() {
                 continue;
             }
-            let price_text = cells[3].trim();
+            let price_text = cell(cols.price).trim().to_string();
             let price = if price_text.is_empty() {
                 None
             } else {
@@ -61,9 +125,13 @@ fn parse_excel_file(path: &str) -> Result<ImportParseResult, String> {
                     }
                 }
             };
+            let caliber = cols
+                .caliber
+                .and_then(|idx| normalize_caliber(&cell(idx)));
             rows.push(ImportedRow {
                 sheet_name: sheet_name.clone(),
                 model,
+                caliber,
                 price,
             });
         }
@@ -108,11 +176,12 @@ async fn insert_import_rows<F: FnMut(usize, usize)>(
             continue;
         };
         sqlx::query(
-            "INSERT INTO prices (category_id, model, price, import_file, imported_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO prices (category_id, model, caliber, price, import_file, imported_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(category_id)
         .bind(&row.model)
+        .bind(&row.caliber)
         .bind(row.price)
         .bind(file_name)
         .bind(imported_at)
@@ -545,6 +614,7 @@ mod tests {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 category_id INTEGER NOT NULL,
                 model TEXT NOT NULL,
+                caliber TEXT,
                 price REAL,
                 version TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -587,10 +657,101 @@ mod tests {
         assert_eq!(parsed.rows.len(), 3);
         assert_eq!(parsed.rows[0].sheet_name, "中压闸阀");
         assert_eq!(parsed.rows[0].model, "Z541W-64RL DN400");
+        assert_eq!(parsed.rows[0].caliber, None);
         assert_eq!(parsed.rows[0].price, Some(76696.0));
         assert_eq!(parsed.rows[1].price, None);
         assert_eq!(parsed.rows[2].price, None);
         assert_eq!(parsed.invalid_price_count, 1);
+    }
+
+    #[test]
+    fn parse_excel_file_matches_columns_by_header_with_caliber() {
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet();
+        worksheet.set_name("低压闸阀").unwrap();
+        worksheet.write_string(0, 0, "序号").unwrap();
+        worksheet.write_string(0, 1, "名称").unwrap();
+        worksheet.write_string(0, 2, "规格型号").unwrap();
+        worksheet.write_string(0, 3, "口径").unwrap();
+        worksheet.write_string(0, 4, "参考价格\n（元）").unwrap();
+        worksheet.write_string(1, 2, "KZ11Y-16C").unwrap();
+        worksheet.write_string(1, 3, "DN20").unwrap();
+        worksheet.write_string(1, 4, "149").unwrap();
+        worksheet.write_string(2, 2, "KZ41Y-16C").unwrap();
+        worksheet.write_string(2, 3, "DN25").unwrap();
+        worksheet.write_string(2, 4, "337").unwrap();
+
+        let path = std::env::temp_dir().join(format!(
+            "zzj_price_parse_caliber_test_{}.xlsx",
+            std::process::id()
+        ));
+        workbook.save(&path).unwrap();
+
+        let parsed = parse_excel_file(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(parsed.rows.len(), 2);
+        assert_eq!(parsed.rows[0].model, "KZ11Y-16C");
+        assert_eq!(parsed.rows[0].caliber.as_deref(), Some("DN20"));
+        assert_eq!(parsed.rows[0].price, Some(149.0));
+        assert_eq!(parsed.rows[1].caliber.as_deref(), Some("DN25"));
+        assert_eq!(parsed.invalid_price_count, 0);
+    }
+
+    #[test]
+    fn parse_excel_file_handles_water_valve_layout_and_numeric_caliber() {
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet();
+        worksheet.set_name("疏水阀").unwrap();
+        // 两行表头，价格在第 9 列（I）
+        worksheet.write_string(0, 0, "序号").unwrap();
+        worksheet.write_string(0, 1, "阀门型式").unwrap();
+        worksheet.write_string(0, 2, "型号").unwrap();
+        worksheet.write_string(0, 3, "口径").unwrap();
+        worksheet.write_string(0, 4, "材料").unwrap();
+        worksheet.write_string(0, 8, "参考价格（元）").unwrap();
+        worksheet.write_string(1, 4, "体、盖").unwrap();
+        worksheet.write_string(1, 5, "启闭件").unwrap();
+        worksheet.write_string(1, 6, "阀座").unwrap();
+        worksheet.write_string(1, 7, "过滤网").unwrap();
+        worksheet.write_string(2, 1, "杠杆浮球式").unwrap();
+        worksheet.write_string(2, 2, "GS11H-16C").unwrap();
+        worksheet.write_number(2, 3, 15.0).unwrap();
+        worksheet.write_number(2, 8, 634.0).unwrap();
+
+        let path = std::env::temp_dir().join(format!(
+            "zzj_price_parse_water_test_{}.xlsx",
+            std::process::id()
+        ));
+        workbook.save(&path).unwrap();
+
+        let parsed = parse_excel_file(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].sheet_name, "疏水阀");
+        assert_eq!(parsed.rows[0].model, "GS11H-16C");
+        assert_eq!(parsed.rows[0].caliber.as_deref(), Some("DN15"));
+        assert_eq!(parsed.rows[0].price, Some(634.0));
+    }
+
+    #[test]
+    fn parse_excel_file_errors_when_required_header_is_missing() {
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet();
+        worksheet.write_string(0, 0, "序号").unwrap();
+        worksheet.write_string(0, 1, "随便一列").unwrap();
+        worksheet.write_string(1, 0, "1").unwrap();
+
+        let path = std::env::temp_dir().join(format!(
+            "zzj_price_parse_bad_header_test_{}.xlsx",
+            std::process::id()
+        ));
+        workbook.save(&path).unwrap();
+
+        let err = parse_excel_file(path.to_str().unwrap()).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("缺少"));
     }
 
     #[tokio::test]
@@ -599,12 +760,14 @@ mod tests {
         let rows = vec![
             ImportedRow {
                 sheet_name: "中压闸阀".into(),
-                model: "Z541W-64RL DN400".into(),
+                model: "Z541W-64RL".into(),
+                caliber: Some("DN400".into()),
                 price: Some(76696.0),
             },
             ImportedRow {
                 sheet_name: "中压闸阀".into(),
                 model: "M2".into(),
+                caliber: None,
                 price: None,
             },
         ];
@@ -628,16 +791,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count.0, 2);
-        let row: (String, Option<f64>, String, String) = sqlx::query_as(
-            "SELECT model, price, import_file, imported_at FROM prices WHERE model = 'Z541W-64RL DN400'",
+        let row: (String, Option<String>, Option<f64>, String, String) = sqlx::query_as(
+            "SELECT model, caliber, price, import_file, imported_at FROM prices WHERE model = 'Z541W-64RL'",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(row.0, "Z541W-64RL DN400");
-        assert_eq!(row.1, Some(76696.0));
-        assert_eq!(row.2, "价格.xlsx");
-        assert_eq!(row.3, "2026-12-29T02:30:00.000Z");
+        assert_eq!(row.0, "Z541W-64RL");
+        assert_eq!(row.1.as_deref(), Some("DN400"));
+        assert_eq!(row.2, Some(76696.0));
+        assert_eq!(row.3, "价格.xlsx");
+        assert_eq!(row.4, "2026-12-29T02:30:00.000Z");
     }
 
     #[tokio::test]
@@ -650,6 +814,7 @@ mod tests {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 category_id INTEGER NOT NULL,
                 model TEXT NOT NULL,
+                caliber TEXT,
                 price REAL CHECK (price IS NULL OR price < 1000),
                 version TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -667,11 +832,13 @@ mod tests {
             ImportedRow {
                 sheet_name: "中压闸阀".into(),
                 model: "OK".into(),
+                caliber: None,
                 price: Some(10.0),
             },
             ImportedRow {
                 sheet_name: "中压闸阀".into(),
                 model: "BAD".into(),
+                caliber: None,
                 price: Some(2000.0),
             },
         ];
