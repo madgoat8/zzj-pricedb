@@ -47,8 +47,7 @@ describe("buildExportRows", () => {
     const records: Partial<PriceRecord>[] = [
       {
         category_name: "中压闸阀",
-        model: "Z541W-64RL",
-        caliber: "DN400",
+        model: "Z541W-64RL DN400",
         price: 76696,
         version: null,
         remark: "备注",
@@ -58,7 +57,6 @@ describe("buildExportRows", () => {
       {
         category_name: undefined,
         model: "手工型号",
-        caliber: null,
         price: null,
         version: "v1",
         remark: null,
@@ -68,18 +66,16 @@ describe("buildExportRows", () => {
     ];
     const rows = buildExportRows(records as PriceRecord[]);
     expect(rows[0]).toEqual(EXPORT_HEADERS);
-    expect(EXPORT_HEADERS).toContain("口径");
     expect(rows).toHaveLength(3);
     expect(rows[1]).toEqual([
       "中压闸阀",
-      "Z541W-64RL",
-      "DN400",
+      "Z541W-64RL DN400",
       "76696",
       "",
       "备注",
       "附件1.xlsx",
       "2026-12-29 10:30:05",
     ]);
-    expect(rows[2]).toEqual(["", "手工型号", "", "", "v1", "", "", ""]);
+    expect(rows[2]).toEqual(["", "手工型号", "", "v1", "", "", ""]);
   });
 });

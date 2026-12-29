@@ -4,7 +4,6 @@ import { formatBeijingTime } from "./time";
 export const EXPORT_HEADERS = [
   "分类",
   "规格型号",
-  "口径",
   "参考价格(元)",
   "版本",
   "备注",
@@ -19,7 +18,6 @@ export function buildExportRows(records: PriceRecord[]): string[][] {
     rows.push([
       r.category_name ?? "",
       r.model,
-      r.caliber ?? "",
       r.price?.toString() ?? "",
       r.version ?? "",
       r.remark ?? "",

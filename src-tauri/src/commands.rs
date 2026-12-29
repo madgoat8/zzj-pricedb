@@ -9,7 +9,6 @@ use tauri::Emitter;
 pub struct ImportedRow {
     pub sheet_name: String,
     pub model: String,
-    pub caliber: Option<String>,
     pub price: Option<f64>,
 }
 
@@ -109,9 +108,13 @@ fn parse_excel_file(path: &str) -> Result<ImportParseResult, String> {
             let cell = |idx: usize| -> String {
                 row.get(idx).map(|c| c.to_string()).unwrap_or_default()
             };
-            let model = cell(cols.model).trim().to_string();
+            let mut model = cell(cols.model).trim().to_string();
             if model.is_empty() {
                 continue;
+            }
+            // 有口径列时合并进型号（如 "KZ11Y-16C DN20"），与 2019 旧模板保持一致
+            if let Some(caliber) = cols.caliber.and_then(|idx| normalize_caliber(&cell(idx))) {
+                model = format!("{model} {caliber}");
             }
             let price_text = cell(cols.price).trim().to_string();
             let price = if price_text.is_empty() {
@@ -125,13 +128,9 @@ fn parse_excel_file(path: &str) -> Result<ImportParseResult, String> {
                     }
                 }
             };
-            let caliber = cols
-                .caliber
-                .and_then(|idx| normalize_caliber(&cell(idx)));
             rows.push(ImportedRow {
                 sheet_name: sheet_name.clone(),
                 model,
-                caliber,
                 price,
             });
         }
@@ -176,12 +175,11 @@ async fn insert_import_rows<F: FnMut(usize, usize)>(
             continue;
         };
         sqlx::query(
-            "INSERT INTO prices (category_id, model, caliber, price, import_file, imported_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO prices (category_id, model, price, import_file, imported_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(category_id)
         .bind(&row.model)
-        .bind(&row.caliber)
         .bind(row.price)
         .bind(file_name)
         .bind(imported_at)
@@ -614,7 +612,6 @@ mod tests {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 category_id INTEGER NOT NULL,
                 model TEXT NOT NULL,
-                caliber TEXT,
                 price REAL,
                 version TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -657,7 +654,6 @@ mod tests {
         assert_eq!(parsed.rows.len(), 3);
         assert_eq!(parsed.rows[0].sheet_name, "中压闸阀");
         assert_eq!(parsed.rows[0].model, "Z541W-64RL DN400");
-        assert_eq!(parsed.rows[0].caliber, None);
         assert_eq!(parsed.rows[0].price, Some(76696.0));
         assert_eq!(parsed.rows[1].price, None);
         assert_eq!(parsed.rows[2].price, None);
@@ -691,10 +687,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(parsed.rows.len(), 2);
-        assert_eq!(parsed.rows[0].model, "KZ11Y-16C");
-        assert_eq!(parsed.rows[0].caliber.as_deref(), Some("DN20"));
+        assert_eq!(parsed.rows[0].model, "KZ11Y-16C DN20");
         assert_eq!(parsed.rows[0].price, Some(149.0));
-        assert_eq!(parsed.rows[1].caliber.as_deref(), Some("DN25"));
+        assert_eq!(parsed.rows[1].model, "KZ41Y-16C DN25");
+        assert_eq!(parsed.rows[1].price, Some(337.0));
         assert_eq!(parsed.invalid_price_count, 0);
     }
 
@@ -730,8 +726,7 @@ mod tests {
 
         assert_eq!(parsed.rows.len(), 1);
         assert_eq!(parsed.rows[0].sheet_name, "疏水阀");
-        assert_eq!(parsed.rows[0].model, "GS11H-16C");
-        assert_eq!(parsed.rows[0].caliber.as_deref(), Some("DN15"));
+        assert_eq!(parsed.rows[0].model, "GS11H-16C DN15");
         assert_eq!(parsed.rows[0].price, Some(634.0));
     }
 
@@ -760,14 +755,12 @@ mod tests {
         let rows = vec![
             ImportedRow {
                 sheet_name: "中压闸阀".into(),
-                model: "Z541W-64RL".into(),
-                caliber: Some("DN400".into()),
+                model: "Z541W-64RL DN400".into(),
                 price: Some(76696.0),
             },
             ImportedRow {
                 sheet_name: "中压闸阀".into(),
                 model: "M2".into(),
-                caliber: None,
                 price: None,
             },
         ];
@@ -791,17 +784,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count.0, 2);
-        let row: (String, Option<String>, Option<f64>, String, String) = sqlx::query_as(
-            "SELECT model, caliber, price, import_file, imported_at FROM prices WHERE model = 'Z541W-64RL'",
+        let row: (String, Option<f64>, String, String) = sqlx::query_as(
+            "SELECT model, price, import_file, imported_at FROM prices WHERE model = 'Z541W-64RL DN400'",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(row.0, "Z541W-64RL");
-        assert_eq!(row.1.as_deref(), Some("DN400"));
-        assert_eq!(row.2, Some(76696.0));
-        assert_eq!(row.3, "价格.xlsx");
-        assert_eq!(row.4, "2026-12-29T02:30:00.000Z");
+        assert_eq!(row.0, "Z541W-64RL DN400");
+        assert_eq!(row.1, Some(76696.0));
+        assert_eq!(row.2, "价格.xlsx");
+        assert_eq!(row.3, "2026-12-29T02:30:00.000Z");
     }
 
     #[tokio::test]
@@ -814,7 +806,6 @@ mod tests {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 category_id INTEGER NOT NULL,
                 model TEXT NOT NULL,
-                caliber TEXT,
                 price REAL CHECK (price IS NULL OR price < 1000),
                 version TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -832,13 +823,11 @@ mod tests {
             ImportedRow {
                 sheet_name: "中压闸阀".into(),
                 model: "OK".into(),
-                caliber: None,
                 price: Some(10.0),
             },
             ImportedRow {
                 sheet_name: "中压闸阀".into(),
                 model: "BAD".into(),
-                caliber: None,
                 price: Some(2000.0),
             },
         ];
@@ -866,3 +855,5 @@ mod tests {
         assert_eq!(category_count.0, 0);
     }
 }
+
+

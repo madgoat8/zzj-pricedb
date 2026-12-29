@@ -1,6 +1,6 @@
 [package]
 name = "阀门价格大全"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 
 [lib]

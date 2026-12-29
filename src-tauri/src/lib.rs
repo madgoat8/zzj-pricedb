@@ -71,6 +71,18 @@ pub(crate) fn build_migrations() -> Vec<Migration> {
             sql: "ALTER TABLE prices ADD COLUMN caliber TEXT;",
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 7,
+            description: "merge_caliber_into_model",
+            sql: "UPDATE prices SET model = model || ' ' || caliber WHERE caliber IS NOT NULL AND TRIM(caliber) <> '';",
+            kind: MigrationKind::Up,
+        },
+        Migration {
+            version: 8,
+            description: "drop_caliber_from_prices",
+            sql: "ALTER TABLE prices DROP COLUMN caliber;",
+            kind: MigrationKind::Up,
+        },
     ]
 }
 
@@ -129,8 +141,8 @@ mod tests {
             sqlx::query(migration.sql).execute(&pool).await.unwrap();
         }
 
-        let row: (Option<String>, Option<String>, String, Option<String>) = sqlx::query_as(
-            "SELECT import_file, imported_at, version, caliber FROM prices WHERE model = 'M1'",
+        let row: (Option<String>, Option<String>, String) = sqlx::query_as(
+            "SELECT import_file, imported_at, version FROM prices WHERE model = 'M1'",
         )
         .fetch_one(&pool)
         .await
@@ -138,7 +150,6 @@ mod tests {
         assert_eq!(row.0, None);
         assert_eq!(row.1, None);
         assert_eq!(row.2, "v1");
-        assert_eq!(row.3, None);
 
         let columns: Vec<(String,)> =
             sqlx::query_as("SELECT name FROM pragma_table_info('prices')")
@@ -147,6 +158,46 @@ mod tests {
                 .unwrap();
         assert!(columns.iter().any(|c| c.0 == "import_file"));
         assert!(columns.iter().any(|c| c.0 == "imported_at"));
-        assert!(columns.iter().any(|c| c.0 == "caliber"));
+        // caliber 列在 v8 已删除
+        assert!(!columns.iter().any(|c| c.0 == "caliber"));
+    }
+
+    #[tokio::test]
+    async fn migrations_merge_existing_caliber_into_model_before_dropping() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        // 模拟 v1.0.3 的库：已执行到 v6，含 caliber 数据
+        for migration in build_migrations().into_iter().filter(|m| m.version <= 6) {
+            sqlx::query(migration.sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO categories (name) VALUES ('疏水阀')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO prices (category_id, model, caliber, price) VALUES (1, 'GS11H-16C', 'DN15', 634.0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for migration in build_migrations().into_iter().filter(|m| m.version > 6) {
+            sqlx::query(migration.sql).execute(&pool).await.unwrap();
+        }
+
+        let row: (String,) = sqlx::query_as("SELECT model FROM prices WHERE model = 'GS11H-16C DN15'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(row.0, "GS11H-16C DN15");
+        let columns: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_info('prices')")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(!columns.iter().any(|c| c.0 == "caliber"));
     }
 }

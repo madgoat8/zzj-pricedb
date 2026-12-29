@@ -39,8 +39,7 @@
 |------|------|------|
 | id | INTEGER | 主键，自增 |
 | category_id | INTEGER | 外键，关联分类表 |
-| model | TEXT | 规格型号 |
-| caliber | TEXT | 口径（如 DN20） |
+| model | TEXT | 规格型号（有口径列时合并口径，如 KZ11Y-16C DN20） |
 | price | REAL | 参考价格（元） |
 | version | TEXT | 版本 |
 | created_at | DATETIME | 创建时间 |
